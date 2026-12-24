@@ -34,6 +34,11 @@
     <display_length compare="ge">360</display_length>
   </recommends>
   <releases>
+    <release version="0.1.2" date="2026-12-24">
+      <description>
+        <p>The About dialog no longer lists a developer.</p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-11-07">
       <description>
         <p>Metainfo updates.</p>

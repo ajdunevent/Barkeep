@@ -1,6 +1,6 @@
 [package]
 name = "barkeep"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "A privacy-friendly loyalty card wallet for the Phosh mobile shell"
 license = "GPL-3.0-or-later"
@@ -42,7 +42,7 @@ glib-build-tools = "0.20"
 # packaged artifacts in this workspace.
 [package.metadata.deb]
 maintainer = "AJ Dunevent <aj@dunevent.net>"
-copyright = "2026, AJ Dunevent <aj@dunevent.net>"
+copyright = "2026, Barkeep contributors"
 assets = [
     ["target/release/barkeep", "usr/bin/", "755"],
     # App-launcher integration -- separate from resources/barkeep.gresource.xml's

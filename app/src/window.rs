@@ -1838,7 +1838,6 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
                 .application_icon(crate::APP_ID)
                 .version(env!("CARGO_PKG_VERSION"))
                 .developer_name("Barkeep contributors")
-                .developers(["AJ Dunevent"])
                 .license_type(gtk::License::Gpl30)
                 .website("https://dev.dunevent.net/aj/Barkeep")
                 .issue_url("https://dev.dunevent.net/aj/Barkeep/issues")
