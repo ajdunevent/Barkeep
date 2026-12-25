@@ -7,12 +7,15 @@ use std::rc::Rc;
 
 use barkeep_core::barcode;
 use crate::camera;
-use barkeep_core::card::{BarcodeType, Card, CardStore, Group, ImportOutcome, OnExpiration, UiState};
+use crate::group_icons;
+use barkeep_core::card::{BarcodeType, Card, CardStore, Group, GroupTabStyle, ImportOutcome, OnExpiration, UiState};
 use uuid::Uuid;
 
 /// A breakpoint and polling approach caused a grow/snap-back glitch.
 const CARD_TILE_WIDTH: i32 = 160;
 const CARD_TILE_HEIGHT: i32 = 100;
+/// How many group icons a tile shows before a "+N" count.
+const MAX_TILE_GROUP_ICONS: usize = 3;
 /// Space under the last row of tiles, clear of the floating add button
 /// and the multiselect toolbar.
 const GRID_BOTTOM_CLEARANCE: i32 = 88;
@@ -182,6 +185,11 @@ fn build_header_menu_buttons() -> HeaderMenuButtons {
     let view_section = gio::Menu::new();
     view_section.append(Some("Hide Presently Invalid Cards"), Some("win.show-valid-only"));
     view_section.append(Some("Hide Archived Cards"), Some("win.show-archived"));
+    let group_tabs_menu = gio::Menu::new();
+    group_tabs_menu.append(Some("Names"), Some("win.group-tabs::names"));
+    group_tabs_menu.append(Some("Icons"), Some("win.group-tabs::icons"));
+    group_tabs_menu.append(Some("Both"), Some("win.group-tabs::both"));
+    view_section.append_submenu(Some("Group Tabs"), &group_tabs_menu);
     view_section.append(Some("Manage Groups"), Some("win.manage-groups"));
     menu_model.append_section(None, &view_section);
     // Own section, between Manage Groups and About, now that Import
@@ -861,7 +869,7 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
                         all_visible_selected_starred = false;
                     }
                 }
-                let tile = build_card_tile(card, selection_badge, &tile_css_providers);
+                let tile = build_card_tile(card, &store_ref.groups, selection_badge, &tile_css_providers);
 
                 // Right-click and long-press both enter/toggle
                 // multiselect for this tile, both calling
@@ -1024,7 +1032,8 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
     register_css(
         ".group-tab { padding: 13px 10px 5px 10px; border-radius: 0; \
          border-bottom: 2px solid transparent; background: none; box-shadow: none; } \
-         .group-tab:checked { border-bottom: 2px solid var(--accent-color); font-weight: bold; }",
+         .group-tab:checked { border-bottom: 2px solid var(--accent-color); font-weight: bold; } \
+         .group-icon-choice.current { background-color: alpha(var(--accent-color), 0.25); }",
     );
 
     // Wired further below, after rebuild_group_tabs exists, since
@@ -1119,6 +1128,7 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
         let rebuild_grid = rebuild_grid.clone();
         let show_archived = show_archived.clone();
         let show_valid_only = show_valid_only.clone();
+        let ui_state = ui_state.clone();
         Rc::new(RefCell::new(move || {
             while let Some(child) = group_tabs_box.first_child() {
                 group_tabs_box.remove(&child);
@@ -1175,8 +1185,10 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
                 return;
             }
 
+            let tab_style = ui_state.borrow().group_tab_style;
             let all_tab = gtk::ToggleButton::builder()
-                .label("All")
+                .child(&build_group_label("All", Some(group_icons::ALL_ICON), tab_style))
+                .tooltip_text("All")
                 .active(selected_group_filter.borrow().is_none())
                 .css_classes(["flat", "group-tab"])
                 .build();
@@ -1192,12 +1204,20 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
             }
             group_tabs_box.append(&all_tab);
 
+            all_tab.update_property(&[gtk::accessible::Property::Label("All")]);
+
             for group in &groups {
                 let tab = gtk::ToggleButton::builder()
-                    .label(&group.name)
+                    .child(&build_group_label(
+                        &group.name,
+                        group_icons::icon_name(group).as_deref(),
+                        tab_style,
+                    ))
+                    .tooltip_text(&group.name)
                     .active(*selected_group_filter.borrow() == Some(group.id))
                     .css_classes(["flat", "group-tab"])
                     .build();
+                tab.update_property(&[gtk::accessible::Property::Label(&group.name)]);
                 tab.set_group(Some(&all_tab));
                 let selected_group_filter = selected_group_filter.clone();
                 let rebuild_grid = rebuild_grid.clone();
@@ -1693,7 +1713,6 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
             let selected_group_filter = selected_group_filter.clone();
             let win_for_detect = win.clone();
             let banner_for_detect = banner.clone();
-            let banner_for_error = banner.clone();
             camera::open_scan_dialog(
                 &win,
                 move |value, kind| {
@@ -1703,7 +1722,6 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
                     prefill.barcode_type = kind;
                     open_edit_dialog(&win_for_detect, &banner_for_detect, prefill, true, store.clone(), refresh.clone(), split_view.clone(), Rc::new(None), rebuild_group_tabs.clone(), rebuild_grid.clone(), selected_group_filter.clone(), EditDialogTab::Card);
                 },
-                move |err| show_banner(&banner_for_error, BannerSeverity::Error, &err),
             );
         });
     }
@@ -1900,6 +1918,29 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
     }
     window.add_action(&show_valid_only_action);
 
+    let group_tabs_action = gio::SimpleAction::new_stateful(
+        "group-tabs",
+        Some(glib::VariantTy::STRING),
+        &group_tab_style_name(ui_state.borrow().group_tab_style).to_variant(),
+    );
+    {
+        let ui_state = ui_state.clone();
+        let rebuild_group_tabs = rebuild_group_tabs.clone();
+        group_tabs_action.connect_activate(move |action, target| {
+            let Some(name) = target.and_then(|v| v.str()) else { return };
+            let style = match name {
+                "names" => GroupTabStyle::Names,
+                "icons" => GroupTabStyle::Icons,
+                _ => GroupTabStyle::Both,
+            };
+            action.set_state(&group_tab_style_name(style).to_variant());
+            ui_state.borrow_mut().group_tab_style = style;
+            ui_state.borrow().save();
+            (rebuild_group_tabs.borrow())();
+        });
+    }
+    window.add_action(&group_tabs_action);
+
     let manage_groups_action = gio::SimpleAction::new("manage-groups", None);
     {
         let store = store.clone();
@@ -1934,7 +1975,27 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
     window
 }
 
-/// Add/rename/remove/reorder groups. Reorder is Up/Down buttons per
+fn group_tab_style_name(style: GroupTabStyle) -> &'static str {
+    match style {
+        GroupTabStyle::Names => "names",
+        GroupTabStyle::Icons => "icons",
+        GroupTabStyle::Both => "both",
+    }
+}
+
+fn build_group_label(name: &str, icon: Option<&str>, style: GroupTabStyle) -> gtk::Box {
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let icon = icon.filter(|_| style != GroupTabStyle::Names);
+    if let Some(icon) = icon {
+        content.append(&gtk::Image::from_icon_name(icon));
+    }
+    if icon.is_none() || style == GroupTabStyle::Both {
+        content.append(&gtk::Label::new(Some(name)));
+    }
+    content
+}
+
+/// Add/rename/remove/reorder groups, and choose their icons. Reorder is Up/Down buttons per
 /// row, not drag-and-drop; index-swap-and-rebuild is simpler and lower
 /// risk than wiring up GtkDragSource/GtkDropTarget correctly.
 /// Which bulk state a group is currently in, relative to the visible-
@@ -2288,7 +2349,21 @@ fn open_manage_groups_dialog(
             let groups = store.borrow().groups.clone();
             let count = groups.len();
             for (index, group) in groups.iter().enumerate() {
-                let row = adw::ActionRow::builder().title(&group.name).build();
+                let row = adw::ActionRow::builder().use_markup(false).title(&group.name).build();
+                {
+                    let store = store.clone();
+                    let rebuild_rows_handle = rebuild_rows_handle.clone();
+                    let rebuild_group_tabs = rebuild_group_tabs.clone();
+                    let rebuild_grid = rebuild_grid.clone();
+                    let group_id = group.id;
+                    let banner = banner.clone();
+                    row.add_prefix(&group_icons::build_picker(group, move |icon| {
+                        report_if_save_failed(&banner, store.borrow_mut().set_group_icon(group_id, icon));
+                        (rebuild_rows_handle.borrow())();
+                        (rebuild_group_tabs.borrow())();
+                        (rebuild_grid.borrow())();
+                    }));
+                }
 
                 let up_button = gtk::Button::from_icon_name("go-up-symbolic");
                 up_button.add_css_class("flat");
@@ -2934,6 +3009,7 @@ enum TileSelectionBadge {
 /// the window resizes.
 fn build_card_tile(
     card: &Card,
+    groups: &[Group],
     selection_badge: TileSelectionBadge,
     tile_css_providers: &Rc<RefCell<HashMap<Uuid, gtk::CssProvider>>>,
 ) -> gtk::Widget {
@@ -2950,32 +3026,17 @@ fn build_card_tile(
     ));
     label.set_wrap(true);
     label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
-    // A wrapping label's natural width still targets fitting the text
-    // on one line; without a cap, a long name's uncapped natural width
-    // could make FlowBox size every cell wider than CARD_TILE_WIDTH.
-    // max_width_chars(18) caps that.
-    //
-    // Not smaller: WordChar wrap falls back to character-by-character
-    // hyphenation when there's no room for even one whole word. 18 was
-    // checked against tile_font_size's buckets: the riskiest is
-    // "11..=16 chars => 15pt", and a 16-char name at 15pt bold comes
-    // to roughly 130-140px, clearing CARD_TILE_WIDTH minus this
-    // label's 20px margins with room to spare.
     label.set_max_width_chars(18);
     label.set_justify(gtk::Justification::Center);
     label.set_halign(gtk::Align::Center);
     label.set_valign(gtk::Align::Center);
-    // Without vexpand, the label only claims its natural height and
-    // sits flush at the top; valign(Center) needs the extra space
-    // vexpand provides to actually center into.
-    label.set_vexpand(true);
     label.set_lines(3);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     label.set_margin_start(10);
     label.set_margin_end(10);
+    label.set_can_target(false);
 
     let card_face = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    card_face.append(&label);
 
     // Unique widget name (-> CSS ID selector) per card: specific
     // enough to beat FlowBoxChild's theme rules without `!important`.
@@ -2990,9 +3051,10 @@ fn build_card_tile(
     let badge_widget_id = format!("barkeep-badge-{}", card.id.simple());
     let archived_badge_widget_id = format!("barkeep-archived-badge-{}", card.id.simple());
     let star_widget_id = format!("barkeep-star-{}", card.id.simple());
+    let group_icons_widget_id = format!("barkeep-group-icons-{}", card.id.simple());
     // Softened rather than full-intensity text_color, to calm down how
     // stark a solid-filled symbolic icon reads at pure black/white
-    // compared to the same color on thin text. Shared across all three
+    // compared to the same color on thin text. Shared across all the
     // icon badges. 0.7 is a starting point, not precisely tuned.
     let softened_badge_color = hex_to_css_rgba(text_color, 0.7);
     let css_text = format!(
@@ -3009,12 +3071,16 @@ fn build_card_tile(
          }} \
          image#{star_id} {{ \
            color: {softened_badge_color}; \
+         }} \
+         box#{group_icons_id} {{ \
+           color: {softened_badge_color}; \
          }}",
         id = widget_id,
         bg = card.color,
         badge_id = badge_widget_id,
         archived_badge_id = archived_badge_widget_id,
         star_id = star_widget_id,
+        group_icons_id = group_icons_widget_id,
     );
     // Reuses this card's cached provider if one exists rather than
     // always constructing a fresh one (see tile_css_providers).
@@ -3042,6 +3108,9 @@ fn build_card_tile(
     // top-left (see TileSelectionBadge).
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&card_face));
+    // The homogeneous FlowBox sizes every column to its widest tile. As
+    // an overlay child, the label is left out of that measurement.
+    overlay.add_overlay(&label);
 
     if card.starred {
         let star = gtk::Image::from_icon_name("starred-symbolic");
@@ -3093,6 +3162,32 @@ fn build_card_tile(
         archived_badge.set_margin_bottom(6);
         archived_badge.set_can_target(false);
         overlay.add_overlay(&archived_badge);
+    }
+
+    let icon_names: Vec<String> = groups
+        .iter()
+        .filter(|g| card.group_ids.contains(&g.id))
+        .filter_map(group_icons::icon_name)
+        .collect();
+    if !icon_names.is_empty() {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+        row.set_widget_name(&group_icons_widget_id);
+        row.set_halign(gtk::Align::Start);
+        row.set_valign(gtk::Align::End);
+        row.set_margin_start(8);
+        row.set_margin_bottom(6);
+        row.set_can_target(false);
+        for name in icon_names.iter().take(MAX_TILE_GROUP_ICONS) {
+            let icon = gtk::Image::from_icon_name(name);
+            icon.set_pixel_size(16);
+            row.append(&icon);
+        }
+        if icon_names.len() > MAX_TILE_GROUP_ICONS {
+            let more = gtk::Label::new(Some(&format!("+{}", icon_names.len() - MAX_TILE_GROUP_ICONS)));
+            more.add_css_class("caption-heading");
+            row.append(&more);
+        }
+        overlay.add_overlay(&row);
     }
 
     overlay.set_width_request(CARD_TILE_WIDTH);
@@ -3167,14 +3262,13 @@ fn show_card_detail(
 
     // Computed here since both groups and expiry need it, though
     // they're displayed separately below.
-    let group_names: Vec<String> = {
-        let store_ref = store.borrow();
-        card.group_ids
-            .iter()
-            .filter_map(|id| store_ref.groups.iter().find(|g| g.id == *id))
-            .map(|g| g.name.clone())
-            .collect()
-    };
+    let groups: Vec<Group> = store
+        .borrow()
+        .groups
+        .iter()
+        .filter(|g| card.group_ids.contains(&g.id))
+        .cloned()
+        .collect();
 
     if let Some(path) = barcode::render_png(card) {
         let picture = gtk::Picture::for_filename(&path);
@@ -3223,11 +3317,24 @@ fn show_card_detail(
             vbox.append(&code_label);
         }
 
-        if !group_names.is_empty() {
-            let groups_label = gtk::Label::new(Some(&group_names.join(", ")));
-            groups_label.set_halign(gtk::Align::Center);
-            groups_label.add_css_class("dim-label");
-            vbox.append(&groups_label);
+        if !groups.is_empty() {
+            let count = groups.len() as u32;
+            let groups_flow_box = gtk::FlowBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .halign(gtk::Align::Center)
+                .max_children_per_line(count)
+                .column_spacing(8)
+                .can_target(false)
+                .can_focus(false)
+                .css_classes(["dim-label"])
+                .build();
+            for group in &groups {
+                let icon = group_icons::icon_name(group);
+                let content = build_group_label(&group.name, icon.as_deref(), GroupTabStyle::Both);
+                content.set_halign(gtk::Align::Center);
+                groups_flow_box.insert(&content, -1);
+            }
+            vbox.append(&groups_flow_box);
         }
         if let Some(expiry) = &card.expiry {
             let today = glib::DateTime::now_local()

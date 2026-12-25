@@ -16,6 +16,32 @@
   <description>
     <p>Barkeep, the BARcode KEEPer, is an adaptive loyalty card wallet for mobile Linux. Cards are stored on the device, scanned with the camera, and shown as barcodes ready for a checkout scanner.</p>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The card grid</caption>
+      <image>https://dev.dunevent.net/aj/Barkeep/raw/branch/main/docs/screenshots/cards.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A barcode ready for the checkout</caption>
+      <image>https://dev.dunevent.net/aj/Barkeep/raw/branch/main/docs/screenshots/barcode.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A QR code in dark mode</caption>
+      <image>https://dev.dunevent.net/aj/Barkeep/raw/branch/main/docs/screenshots/qr.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Changing several cards at once</caption>
+      <image>https://dev.dunevent.net/aj/Barkeep/raw/branch/main/docs/screenshots/select.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Choosing an icon for a group</caption>
+      <image>https://dev.dunevent.net/aj/Barkeep/raw/branch/main/docs/screenshots/groups.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Editing a card</caption>
+      <image>https://dev.dunevent.net/aj/Barkeep/raw/branch/main/docs/screenshots/edit.png</image>
+    </screenshot>
+  </screenshots>
   <launchable type="desktop-id">net.dunevent.Barkeep.desktop</launchable>
   <provides>
     <binary>barkeep</binary>
@@ -34,6 +60,24 @@
     <display_length compare="ge">360</display_length>
   </recommends>
   <releases>
+    <release version="0.2.0" date="2026-12-25">
+      <description>
+        <ul>
+          <li>Groups can have icons, shown on their cards and tabs</li>
+          <li>Group tabs can show names, icons, or both</li>
+          <li>Barkeep's symbolic icon no longer appears as a solid shape</li>
+          <li>The card grid no longer drops to one column because of a card's name</li>
+          <li>Exports now keep groups, stars, links, archived cards, and expiration actions, and can still be imported by Catima</li>
+          <li>Exports with dates or cards without a code now import correctly in Catima</li>
+          <li>Imports from Catima now keep groups, stars, and archived cards, and read dates correctly</li>
+          <li>Camera scanning in the Flatpak goes through the camera portal, so Barkeep no longer needs access to every device</li>
+          <li>If the camera isn't available, the scan window offers scanning from an image</li>
+          <li>Closing the scan window without scanning no longer leaves Barkeep busy in the background</li>
+          <li>The Flatpak uses the GNOME 51 runtime</li>
+          <li>Screenshots added</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.2" date="2026-12-24">
       <description>
         <p>The About dialog no longer lists a developer.</p>

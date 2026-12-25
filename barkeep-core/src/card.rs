@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -209,6 +210,22 @@ impl OnExpiration {
         ]
     }
 
+    fn to_csv_name(self) -> &'static str {
+        match self {
+            OnExpiration::DoNothing => "nothing",
+            OnExpiration::Archive => "archive",
+            OnExpiration::Delete => "delete",
+        }
+    }
+
+    fn from_csv_name(name: &str) -> OnExpiration {
+        match name {
+            "archive" => OnExpiration::Archive,
+            "delete" => OnExpiration::Delete,
+            _ => OnExpiration::DoNothing,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             OnExpiration::DoNothing => "Do Nothing",
@@ -225,6 +242,19 @@ impl OnExpiration {
 pub struct Group {
     pub id: Uuid,
     pub name: String,
+    /// An id from the app's own icon list.
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+/// What the group filter tabs show. A group without an icon shows its
+/// name in every style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GroupTabStyle {
+    Names,
+    Icons,
+    #[default]
+    Both,
 }
 
 /// A single loyalty / membership card.
@@ -332,6 +362,10 @@ pub struct UiState {
     pub hide_invalid: bool,
     pub search_bar_visible: bool,
     pub selected_group: Option<Uuid>,
+    /// serde(default): a missing field would otherwise fail the parse and
+    /// reset every other setting.
+    #[serde(default)]
+    pub group_tab_style: GroupTabStyle,
 }
 
 impl UiState {
@@ -529,7 +563,7 @@ impl CardStore {
         let name = name.into();
         self.mutate_then_save(move |store| {
             let id = Uuid::new_v4();
-            store.groups.push(Group { id, name });
+            store.groups.push(Group { id, name, icon: None });
             id
         })
     }
@@ -539,6 +573,14 @@ impl CardStore {
         self.mutate_then_save(move |store| {
             if let Some(group) = store.groups.iter_mut().find(|g| g.id == id) {
                 group.name = new_name;
+            }
+        })
+    }
+
+    pub fn set_group_icon(&mut self, id: Uuid, icon: Option<String>) -> io::Result<()> {
+        self.mutate_then_save(move |store| {
+            if let Some(group) = store.groups.iter_mut().find(|g| g.id == id) {
+                group.icon = icon;
             }
         })
     }
@@ -756,48 +798,80 @@ impl CardStore {
         results
     }
 
-    /// Exports the store as a bare CSV, in Catima's card-table column
-    /// layout, without the zip wrapper or `catima.csv` internal
-    /// filename Catima uses. `balance`/`balancetype` (Catima features
-    /// Barkeep has no equivalent for) are left blank. `group_ids`/
-    /// `archived` have no matching Catima columns, so they only
-    /// round-trip through Barkeep's own JSON export.
+    /// Exports the store as a bare CSV in Catima's version 2 layout:
+    /// groups, cards, and card/group links, separated by blank lines.
+    /// `link`, `on_expiration`, and group icons have no Catima equivalent
+    /// and go in extra columns, which Catima ignores.
     pub fn export_to(&self, dest: &Path) -> io::Result<()> {
-        let mut writer = csv::Writer::from_path(dest)?;
-        writer
-            .write_record([
-                "_id",
-                "store",
-                "note",
-                "validfrom",
-                "expiry",
-                "balance",
-                "balancetype",
-                "cardid",
-                "barcodeid",
-                "barcodetype",
-                "headercolor",
-            ])
-            .map_err(csv_io_err)?;
+        fs::write(dest, self.to_catima_csv()?)
+    }
+
+    fn to_catima_csv(&self) -> io::Result<String> {
+        let mut groups = vec![vec!["_id".to_string(), GROUP_ICON_COLUMN.to_string()]];
+        groups.extend(self.groups.iter().map(|g| vec![g.name.clone(), g.icon.clone().unwrap_or_default()]));
+
+        let mut cards = vec![[
+            "_id",
+            "store",
+            "note",
+            "validfrom",
+            "expiry",
+            "balance",
+            "balancetype",
+            "cardid",
+            "barcodeid",
+            "barcodetype",
+            "barcodeencoding",
+            "headercolor",
+            "starstatus",
+            "lastused",
+            "archive",
+            LINK_COLUMN,
+            ON_EXPIRATION_COLUMN,
+        ]
+        .map(String::from)
+        .to_vec()];
+        let mut links = vec![vec!["cardId".to_string(), "groupId".to_string()]];
+
         for (i, card) in self.cards.iter().enumerate() {
-            writer
-                .write_record([
-                    i.to_string(),
-                    card.name.clone(),
-                    card.notes.clone(),
-                    card.valid_from.clone().unwrap_or_default(),
-                    card.expiry.clone().unwrap_or_default(),
-                    String::new(),
-                    String::new(),
-                    card.code_value.clone(),
-                    card.code_value.clone(),
-                    card.barcode_type.to_catima_name().to_string(),
-                    hex_to_signed_argb(&card.color).to_string(),
-                ])
-                .map_err(csv_io_err)?;
+            let id = (i + 1).to_string();
+            let flag = |on: bool| if on { "1" } else { "0" }.to_string();
+            // Catima rejects the whole file if any card has an empty
+            // store or cardid.
+            let or = |value: &str, fallback: &str| {
+                if value.is_empty() { fallback } else { value }.to_string()
+            };
+            cards.push(vec![
+                id.clone(),
+                or(&card.name, "Unnamed card"),
+                card.notes.clone(),
+                iso_to_catima_date(card.valid_from.as_deref()),
+                iso_to_catima_date(card.expiry.as_deref()),
+                "0".to_string(),
+                String::new(),
+                or(&card.code_value, NO_CODE_PLACEHOLDER),
+                String::new(),
+                card.barcode_type.to_catima_name().to_string(),
+                // Catima assumes ISO-8859-1 when this is empty.
+                if card.code_value.is_ascii() { "" } else { "UTF-8" }.to_string(),
+                hex_to_signed_argb(&card.color).to_string(),
+                flag(card.starred),
+                "0".to_string(),
+                flag(card.archived),
+                card.link.clone().unwrap_or_default(),
+                card.on_expiration.to_csv_name().to_string(),
+            ]);
+            for group in self.groups.iter().filter(|g| card.group_ids.contains(&g.id)) {
+                links.push(vec![id.clone(), group.name.clone()]);
+            }
         }
-        writer.flush()?;
-        Ok(())
+
+        Ok(format!(
+            "2\r\n\r\n{}\r\n{}\r\n{}",
+            csv_section(&groups)?,
+            csv_section(&cards)?,
+            csv_section(&links)?
+        ))
     }
 
     /// Imports cards from a file of unknown provenance, auto-detecting
@@ -884,7 +958,7 @@ impl CardStore {
         }
 
         if text.contains(CATIMA_CARD_HEADER_PREFIX) {
-            return self.append_imported(parse_catima_csv(&text)?).map(ImportOutcome::Imported);
+            return self.append_with_groups(parse_catima_csv(&text)?).map(ImportOutcome::Imported);
         }
 
         if text.contains(LOYALTYCARDKEYCHAIN_HEADER) {
@@ -903,7 +977,7 @@ impl CardStore {
             return Ok(ImportOutcome::NeedsFallbackConfirmation(cards));
         }
 
-        Err("Unrecognized file format -- Barkeep can import its own export (.json), a Catima backup (.zip or .csv), a LoyaltyCardKeychain export (.csv), a UBcards wallet.ini, a Voucher Vault export (.json), or an Apple Wallet pass (.pkpass).".to_string())
+        Err("Unrecognized file format -- Barkeep can import its own export (.csv), a Catima backup (.zip or .csv), a LoyaltyCardKeychain export (.csv), a UBcards wallet.ini, a Voucher Vault export (.json), or an Apple Wallet pass (.pkpass).".to_string())
     }
 
     /// Imports a single Apple Wallet pass. `.pkpass` is a zip containing
@@ -1124,7 +1198,7 @@ impl CardStore {
 
         if let Some((_, catima_bytes)) = files.iter().find(|(name, _)| name == "catima.csv") {
             let text = String::from_utf8_lossy(catima_bytes).into_owned();
-            return self.append_imported(parse_catima_csv(&text)?).map(ImportOutcome::Imported);
+            return self.append_with_groups(parse_catima_csv(&text)?).map(ImportOutcome::Imported);
         }
         if let Some((_, fidme_bytes)) = files.iter().find(|(name, _)| name == "loyalty_programs.csv") {
             let text = String::from_utf8_lossy(fidme_bytes).into_owned();
@@ -1165,7 +1239,7 @@ impl CardStore {
                 .map_err(|e| e.to_string())?
                 .read_to_string(&mut csv_text)
                 .map_err(|e| e.to_string())?;
-            return self.append_imported(parse_catima_csv(&csv_text)?);
+            return self.append_with_groups(parse_catima_csv(&csv_text)?);
         }
 
         if archive.by_name("loyalty_programs.csv").is_ok() {
@@ -1195,9 +1269,39 @@ impl CardStore {
     /// Public so window.rs can call this directly once the user
     /// confirms a fallback-parsed import.
     pub fn append_imported(&mut self, cards: Vec<Card>) -> Result<ImportSummary, String> {
+        self.append_with_groups((cards, Vec::new()))
+    }
+
+    /// Like append_imported, for cards whose group_ids refer to the
+    /// accompanying groups. A group whose name already exists is mapped
+    /// onto the existing one.
+    fn append_with_groups(
+        &mut self,
+        (cards, groups): (Vec<Card>, Vec<Group>),
+    ) -> Result<ImportSummary, String> {
         self.mutate_then_save(move |store| {
+            let mut group_map = HashMap::new();
+            for group in groups {
+                let id = match store.groups.iter_mut().find(|g| g.name == group.name) {
+                    Some(existing) => {
+                        if existing.icon.is_none() {
+                            existing.icon = group.icon.clone();
+                        }
+                        existing.id
+                    }
+                    None => {
+                        store.groups.push(group.clone());
+                        group.id
+                    }
+                };
+                group_map.insert(group.id, id);
+            }
+
             let mut summary = ImportSummary::default();
-            for card in cards {
+            for mut card in cards {
+                for id in &mut card.group_ids {
+                    *id = group_map.get(id).copied().unwrap_or(*id);
+                }
                 let existing_index = if card.code_value.is_empty() {
                     None
                 } else {
@@ -1224,11 +1328,91 @@ impl CardStore {
 }
 
 /// Fills in whatever the existing card is missing from a duplicate,
-/// without overwriting what it already has. Currently just notes.
+/// without overwriting what it already has.
 fn merge_into(existing: &mut Card, imported: &Card) {
+    if existing.link.is_none() {
+        existing.link = imported.link.clone();
+    }
+    for id in &imported.group_ids {
+        if !existing.group_ids.contains(id) {
+            existing.group_ids.push(*id);
+        }
+    }
     if existing.notes.is_empty() && !imported.notes.is_empty() {
         existing.notes = imported.notes.clone();
     }
+}
+
+const LINK_COLUMN: &str = "barkeep_link";
+const GROUP_ICON_COLUMN: &str = "barkeep_icon";
+const ON_EXPIRATION_COLUMN: &str = "barkeep_onexpiration";
+/// Stands in for an empty code in an export.
+const NO_CODE_PLACEHOLDER: &str = "-";
+
+fn csv_section(rows: &[Vec<String>]) -> io::Result<String> {
+    let mut writer = csv::WriterBuilder::new()
+        .terminator(csv::Terminator::CRLF)
+        .from_writer(Vec::new());
+    for row in rows {
+        writer.write_record(row).map_err(csv_io_err)?;
+    }
+    let bytes = writer.into_inner().map_err(|e| e.into_error())?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+const MS_PER_HOUR: i64 = 3_600_000;
+const MS_PER_DAY: i64 = 24 * MS_PER_HOUR;
+
+/// Catima stores dates as epoch milliseconds, at UTC midnight or local
+/// midnight depending on where the card came from. Rounding to the
+/// nearest UTC midnight recovers the date in both cases. Exports from
+/// Barkeep 0.1.2 and earlier have ISO dates here, which pass through.
+fn catima_date_to_iso(field: &str) -> Option<String> {
+    let field = field.trim();
+    if field.is_empty() {
+        return None;
+    }
+    let Ok(ms) = field.parse::<i64>() else {
+        return Some(field.to_string());
+    };
+    let (y, m, d) = civil_from_days((ms + 12 * MS_PER_HOUR).div_euclid(MS_PER_DAY));
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+/// 11:00 UTC falls on the same calendar day from UTC-11 to UTC+12, and
+/// still rounds back to that day in catima_date_to_iso.
+fn iso_to_catima_date(date: Option<&str>) -> String {
+    let parse = |date: &str| {
+        let mut parts = date.trim().splitn(3, '-').map(|p| p.parse::<i64>().ok());
+        let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+        ((1..=12).contains(&m) && (1..=31).contains(&d)).then(|| days_from_civil(y, m, d))
+    };
+    date.and_then(parse)
+        .map(|days| (days * MS_PER_DAY + 11 * MS_PER_HOUR).to_string())
+        .unwrap_or_default()
+}
+
+/// Days since 1970-01-01, proleptic Gregorian.
+/// See: https://howardhinnant.github.io/date_algorithms.html
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+/// Inverse of days_from_civil.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, doy - (153 * mp + 2) / 5 + 1)
 }
 
 fn csv_io_err(e: csv::Error) -> io::Error {
@@ -1279,12 +1463,35 @@ fn extract_zip_files(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     Ok(files)
 }
 
-fn parse_catima_csv(text: &str) -> Result<Vec<Card>, String> {
-    parse_card_table_csv(text, CATIMA_CARD_HEADER_PREFIX, "Catima")
+fn parse_catima_csv(text: &str) -> Result<(Vec<Card>, Vec<Group>), String> {
+    let (cards, mut groups) = parse_card_table_csv(text, CATIMA_CARD_HEADER_PREFIX, "Catima")?;
+
+    // The table before the cards lists every group in display order,
+    // including empty ones.
+    let before_cards = text.split(CATIMA_CARD_HEADER_PREFIX).next().unwrap_or_default();
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(before_cards.as_bytes());
+    let mut ordered = Vec::new();
+    for record in reader.records().filter_map(|r| r.ok()).skip_while(|r| &r[0] != "_id").skip(1) {
+        let name = &record[0];
+        if name.is_empty() {
+            continue;
+        }
+        let mut group = match groups.iter().position(|g| g.name == name) {
+            Some(i) => groups.remove(i),
+            None => Group { id: Uuid::new_v4(), name: name.to_string(), icon: None },
+        };
+        group.icon = record.get(1).filter(|icon| !icon.is_empty()).map(str::to_string);
+        ordered.push(group);
+    }
+    ordered.append(&mut groups);
+    Ok((cards, ordered))
 }
 
 fn parse_loyaltycardkeychain_csv(text: &str) -> Result<Vec<Card>, String> {
-    parse_card_table_csv(text, LOYALTYCARDKEYCHAIN_HEADER, "LoyaltyCardKeychain")
+    parse_card_table_csv(text, LOYALTYCARDKEYCHAIN_HEADER, "LoyaltyCardKeychain").map(|(cards, _)| cards)
 }
 
 /// Guesses a barcode format from the encoded value's shape, for
@@ -2232,7 +2439,7 @@ fn parse_css_rgb_color(value: &str) -> Option<String> {
 /// rather than fixed position, so a format-specific extra column (like
 /// Catima's `barcodeencoding`) can't silently shift every field after
 /// it.
-fn parse_card_table_csv(text: &str, header_marker: &str, format_label: &str) -> Result<Vec<Card>, String> {
+fn parse_card_table_csv(text: &str, header_marker: &str, format_label: &str) -> Result<(Vec<Card>, Vec<Group>), String> {
     let header_pos = text.find(header_marker).ok_or_else(|| {
         format!("this doesn't look like a {format_label} export (card table header not found)")
     })?;
@@ -2255,6 +2462,11 @@ fn parse_card_table_csv(text: &str, header_marker: &str, format_label: &str) -> 
     // columns; get() handles a missing column gracefully.
     let validfrom_idx = col("validfrom");
     let expiry_idx = col("expiry");
+    let starstatus_idx = col("starstatus");
+    let archive_idx = col("archive");
+    let link_idx = col(LINK_COLUMN);
+    let on_expiration_idx = col(ON_EXPIRATION_COLUMN);
+    let id_idx = col("_id");
     let expected_len = headers.len();
 
     let get = |record: &csv::StringRecord, idx: Option<usize>| {
@@ -2262,7 +2474,9 @@ fn parse_card_table_csv(text: &str, header_marker: &str, format_label: &str) -> 
     };
 
     let mut cards = Vec::new();
-    for result in reader.records() {
+    let mut card_indexes = HashMap::new();
+    let mut records = reader.records();
+    for result in records.by_ref() {
         let record = result.map_err(|e| e.to_string())?;
         // A card row has as many columns as the header we just parsed.
         // Once we hit the link table ("cardId,groupId", 2 columns) or a
@@ -2288,6 +2502,11 @@ fn parse_card_table_csv(text: &str, header_marker: &str, format_label: &str) -> 
         } else {
             card_id_field
         };
+        let code_value = if on_expiration_idx.is_some() && code_value == NO_CODE_PLACEHOLDER {
+            String::new()
+        } else {
+            code_value
+        };
 
         let barcode_type = if barcode_type_field.trim().is_empty() {
             BarcodeType::NoCode
@@ -2302,16 +2521,33 @@ fn parse_card_table_csv(text: &str, header_marker: &str, format_label: &str) -> 
         card.code_value = code_value;
         card.barcode_type = barcode_type;
         card.color = color;
-        if !valid_from_field.trim().is_empty() {
-            card.valid_from = Some(valid_from_field);
-        }
-        if !expiry_field.trim().is_empty() {
-            card.expiry = Some(expiry_field);
-        }
+        card.valid_from = catima_date_to_iso(&valid_from_field);
+        card.expiry = catima_date_to_iso(&expiry_field);
+        card.starred = get(&record, starstatus_idx) == "1";
+        card.archived = get(&record, archive_idx) == "1";
+        card.link = Some(get(&record, link_idx)).filter(|l| !l.is_empty());
+        card.on_expiration = OnExpiration::from_csv_name(&get(&record, on_expiration_idx));
+        card_indexes.insert(get(&record, id_idx), cards.len());
         cards.push(card);
     }
 
-    Ok(cards)
+    // The loop above stops at the link table's header, leaving its rows.
+    let mut groups: Vec<Group> = Vec::new();
+    for record in records.filter_map(|r| r.ok()).filter(|r| r.len() == 2) {
+        let Some(&index) = card_indexes.get(&record[0]) else { continue };
+        let name = &record[1];
+        let id = match groups.iter().find(|g| g.name == name) {
+            Some(group) => group.id,
+            None => {
+                let id = Uuid::new_v4();
+                groups.push(Group { id, name: name.to_string(), icon: None });
+                id
+            }
+        };
+        cards[index].group_ids.push(id);
+    }
+
+    Ok((cards, groups))
 }
 
 /// Catima stores header color as a signed 32-bit ARGB int (Android's
@@ -2354,4 +2590,119 @@ fn hsl_to_hex(h: f64, s: f64, l: f64) -> String {
     let g = ((g1 + m) * 255.0).round() as u8;
     let b = ((b1 + m) * 255.0).round() as u8;
     format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(name: &str) -> CardStore {
+        let dir = std::env::temp_dir().join(format!("barkeep-test-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        CardStore { path: dir.join("cards.json"), cards: Vec::new(), groups: Vec::new() }
+    }
+
+    fn sample(name: &str) -> CardStore {
+        let mut store = store(name);
+        let group = |name: &str| Group { id: Uuid::new_v4(), name: name.to_string(), icon: None };
+        store.groups = vec![group("Zoo, \"big\""), group("Café"), group("Empty")];
+        store.groups[1].icon = Some("coffee".into());
+        let ids: Vec<Uuid> = store.groups.iter().map(|g| g.id).collect();
+
+        let mut full = Card::new("Tilt & \"Timber\", Inc");
+        full.barcode_type = BarcodeType::Code128;
+        full.code_value = "ABC-1".into();
+        full.color = "#1A5FB4".into();
+        full.notes = "one\n\nthree, \"quoted\"".into();
+        full.starred = true;
+        full.archived = true;
+        full.link = Some("https://example.com/?a=1,2".into());
+        full.valid_from = Some("2024-02-29".into());
+        full.expiry = Some("2027-01-01".into());
+        full.on_expiration = OnExpiration::Archive;
+        full.group_ids = vec![ids[0], ids[1]];
+
+        let mut bare = Card::new("No Code");
+        bare.barcode_type = BarcodeType::NoCode;
+        bare.color = "#000000".into();
+
+        let mut unicode = Card::new("Größe");
+        unicode.code_value = "日本".into();
+        unicode.color = "#FFFFFF".into();
+        unicode.on_expiration = OnExpiration::Delete;
+        unicode.group_ids = vec![ids[1]];
+        store.cards = vec![full, bare, unicode];
+        store
+    }
+
+    /// Everything but the ids, which an import assigns afresh.
+    fn contents(store: &CardStore) -> (Vec<(String, Option<String>)>, Vec<serde_json::Value>) {
+        let names = store.groups.iter().map(|g| (g.name.clone(), g.icon.clone())).collect();
+        let cards = store
+            .cards
+            .iter()
+            .map(|card| {
+                let mut value = serde_json::to_value(card).unwrap();
+                let groups: Vec<_> = card
+                    .group_ids
+                    .iter()
+                    .map(|id| store.groups.iter().find(|g| g.id == *id).unwrap().name.clone())
+                    .collect();
+                value["group_ids"] = groups.into();
+                value["id"] = serde_json::Value::Null;
+                value
+            })
+            .collect();
+        (names, cards)
+    }
+
+    #[test]
+    fn export_round_trips() {
+        let original = sample("export");
+        let file = original.path.with_file_name("export.csv");
+        original.export_to(&file).unwrap();
+        if let Ok(copy) = std::env::var("BARKEEP_EXPORT_COPY") {
+            fs::copy(&file, copy).unwrap();
+        }
+
+        let mut restored = store("restore");
+        assert!(matches!(restored.import_any(&file), Ok(ImportOutcome::Imported(s)) if s.imported == 3));
+        assert_eq!(contents(&restored), contents(&original));
+    }
+
+    #[test]
+    fn import_merges_groups_by_name() {
+        let original = sample("merge");
+        let text = original.to_catima_csv().unwrap();
+        let mut target = store("target");
+        let existing = target.add_group("Café").unwrap();
+        target.append_with_groups(parse_catima_csv(&text).unwrap()).unwrap();
+        target.append_with_groups(parse_catima_csv(&text).unwrap()).unwrap();
+        assert_eq!(target.groups.len(), 3);
+        assert_eq!(target.cards[0].group_ids.len(), 2);
+        assert!(target.cards[0].group_ids.contains(&existing));
+        assert_eq!(target.groups[0].icon.as_deref(), Some("coffee"));
+    }
+
+    #[test]
+    fn ui_state_from_an_older_version_keeps_its_settings() {
+        let old = r#"{"hide_archived":true,"hide_invalid":true,"search_bar_visible":false,"selected_group":null}"#;
+        let state: UiState = serde_json::from_str(old).unwrap();
+        assert!(state.hide_archived && state.group_tab_style == GroupTabStyle::Both);
+    }
+
+    #[test]
+    fn catima_dates() {
+        // 2026-06-30 as UTC midnight, and as local midnight at UTC-6 and UTC+9.
+        for ms in ["1782777600000", "1782799200000", "1782745200000"] {
+            assert_eq!(catima_date_to_iso(ms).as_deref(), Some("2026-06-30"));
+        }
+        assert_eq!(catima_date_to_iso("2026-06-30").as_deref(), Some("2026-06-30"));
+        assert_eq!(catima_date_to_iso(" "), None);
+        assert_eq!(iso_to_catima_date(Some("soon")), "");
+        for days in -200_000..200_000 {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y, m, d), days);
+        }
+    }
 }

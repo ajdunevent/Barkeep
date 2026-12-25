@@ -1,55 +1,64 @@
+<p align="center">
+  <img src="app/resources/net.dunevent.Barkeep.svg" width="128" alt="Barkeep icon">
+</p>
+
 # Barkeep
 
-Barkeep, the BARcode KEEPer, is an adaptive loyalty card wallet for mobile Linux. Cards are stored on the device, added by scanning or typing, and shown as full-screen barcodes ready for a checkout scanner. It is built with Rust, GTK4 and libadwaita for Phosh, and is developed on a FuriLabs FLX1S running FuriOS.
+Barkeep, the ***bar***code ***keep***er, is an adaptive loyalty card wallet for mobile Linux.
 
-Barkeep keeps everything local. It has no accounts and makes no network connections of its own.
+Your cards stay on your device. Barkeep has no accounts, no tracking, and no network connections of its own.
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/cards.png" width="250" alt="The card grid, with starred cards first, tabs for groups, and group icons on each card">
+  <img src="docs/screenshots/barcode.png" width="250" alt="A barcode shown full-screen in the card's color">
+  <img src="docs/screenshots/qr.png" width="250" alt="A QR code shown full-screen in dark mode">
+  <img src="docs/screenshots/select.png" width="250" alt="Several cards selected, with actions to star, archive, group, or delete them">
+  <img src="docs/screenshots/groups.png" width="250" alt="Choosing an icon for a group">
+  <img src="docs/screenshots/edit.png" width="250" alt="Editing a card, with a live preview of its barcode">
+</p>
 
 ## Features
 
-- Add a card by scanning with the camera, scanning from an image, or entering it manually.
-- Show any card's barcode or QR code full-screen, with copy and share actions for the code.
-- Organize cards into groups, search them, star them, and archive them.
-- Set validity dates on cards and hide cards that are not currently valid.
-- Import from Barkeep exports, Catima, Loyalty Card Keychain, UBcards, FidMe, Voucher Vault and Apple Wallet (`.pkpass`) files. Unrecognized text files are parsed on a best-effort basis after asking for confirmation.
-- Export the whole collection as a Barkeep `.json` file.
+### Ready to scan
+
+- Each card opens full-screen in its own color, with the code as large as it will fit
+- 13 kinds of code, from everyday store barcodes and QR codes to PDF417, Aztec, and Data Matrix
+- Star the cards you use most to keep them at the top
+- Copy a card's number or its barcode image to send to someone else
+
+### Quick to fill
+
+- Scan a card with the camera, pick a photo or screenshot of it, or type it in and watch the barcode take shape as you go
+- Bring your cards with you from Catima, Loyalty Card Keychain, UBcards, FidMe, Voucher Vault, or an Apple Wallet pass (`.pkpass`)
+- Import a file from somewhere else, and Barkeep will find what cards it can and ask before adding them
+- Cards you already have are recognized, so importing twice doesn't leave you with duplicates
+
+### Easy to keep tidy
+
+- Sort cards into groups, with a tab for each, and put a card in as many as you like
+- Give each group an icon, shown on its cards, and choose whether the tabs show names, icons, or both
+- Search by name, notes, or group
+- Add notes and a link to any card
+- Set the dates a card is valid, and have it archived or deleted once it expires
+- Select several cards to star, archive, group, or delete them together
+- Export everything to one file for a backup or a new phone, and import that same file into Catima if you ever want to switch
 
 ## Install
-
-### Flatpak (recommended)
 
 | <a href="https://ajdunevent.github.io/AJHub/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://ajdunevent.github.io/AJHub/badges/button-dark.svg"><img src="https://ajdunevent.github.io/AJHub/badges/button-light.svg" alt="AJHub, published with FrogPak" height="48"></picture></a> | <a href="https://furihub.github.io/repo/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://furihub.github.io/repo/badges/button-dark.svg"><img src="https://furihub.github.io/repo/badges/button-light.svg" alt="FuriHub, published with FrogPak" height="48"></picture></a> |
 | --- | --- |
 | x86_64 & aarch64 | aarch64 only |
 
-### Debian package
-
-Build on the target device, since a package built elsewhere links against the wrong libraries:
-
-```
-cargo build --release
-cargo deb -p barkeep
-sudo apt install ./target/debian/barkeep_<version>_arm64.deb
-```
-
-## Building
-
-Barkeep needs GTK 4.12 or newer, libadwaita 1.5 or newer, GStreamer with its base and good plugins, and the `gtk4paintablesink` GStreamer element for the camera preview.
-
-```
-cargo run -p barkeep
-```
-
-To build and install a Flatpak with the Flatpak SDK, run `build-aux/dev.sh`. It asks for the architecture, the output (a `.flatpak` file in `dist/`, an install, or both) and the Cargo profile. Building for the other architecture needs QEMU user emulation.
-
-## Notes for the FLX1S
-
-- GTK's default Vulkan renderer causes severe lag on this device. Start the app with `GSK_RENDERER=ngl`. For the Flatpak: `flatpak override --user --env=GSK_RENDERER=ngl net.dunevent.Barkeep`.
-- The camera source is chosen at startup from `droidcamsrc`, `libcamerasrc`, `pipewiresrc` and `v4l2src`, in that order. On the FLX1S, `droidcamsrc` is the one that performs well.
-
 ## Data
 
-Cards are saved in `$XDG_DATA_HOME/barkeep/cards.json` and interface state in `$XDG_STATE_HOME/barkeep/ui-state.json`. The Flatpak keeps these under `~/.var/app/net.dunevent.Barkeep/`, separate from a Debian package install. To move cards between the two, export from one and import into the other.
+Cards are saved in `$XDG_DATA_HOME/barkeep/cards.json` and interface state in `$XDG_STATE_HOME/barkeep/ui-state.json`.
+
+## Feedback and support
+
+Bugs and ideas are welcome in the [issue tracker](https://dev.dunevent.net/aj/Barkeep/issues). If you would like to support the work, [donations](https://dunevent.net/donate) are appreciated.
 
 ## License
 
-GPL-3.0-or-later.
+GPL-3.0-or-later. See [LICENSE](LICENSE). The interface and group icons come from GNOME's [Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit) (CC0), the set behind [Icon Library](https://gitlab.gnome.org/World/design/icon-library).

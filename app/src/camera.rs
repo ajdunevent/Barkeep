@@ -3,6 +3,9 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_app as gst_app;
 use gtk::{gio, glib};
+use std::cell::Cell;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -24,6 +27,11 @@ use barkeep_core::card::BarcodeType;
 // detect_camera_source() picks whichever element is actually
 // registered on the system, in this priority order.
 //
+// In a Flatpak none of that applies: the runtime has neither
+// `droidcamsrc` nor `libcamerasrc`, and the camera is only reachable
+// through the camera portal, which hands over a PipeWire connection for
+// `pipewiresrc`.
+//
 // The gtk4paintablesink element requires the `gstreamer1.0-gtk4`
 // plugin package installed system-wide; Cargo can't pull it in.
 //
@@ -43,7 +51,14 @@ use barkeep_core::card::BarcodeType;
 /// Cheap heuristic for whether to grey out the "Scan with Camera" menu
 /// item. Doesn't guarantee GStreamer can actually open the device,
 /// just that something camera-shaped exists.
+///
+/// Always true in a Flatpak, which can't see /dev/video*. The portal's
+/// IsCameraPresent is no substitute: it reads false on FuriOS although
+/// the camera works.
 pub fn camera_available() -> bool {
+    if in_flatpak() {
+        return true;
+    }
     std::fs::read_dir("/dev")
         .map(|entries| {
             entries
@@ -51,6 +66,103 @@ pub fn camera_available() -> bool {
                 .any(|e| e.file_name().to_string_lossy().starts_with("video"))
         })
         .unwrap_or(false)
+}
+
+fn in_flatpak() -> bool {
+    std::path::Path::new("/.flatpak-info").exists()
+}
+
+const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_CAMERA: &str = "org.freedesktop.portal.Camera";
+
+fn portal_error(e: glib::Error) -> String {
+    format!("The camera portal didn't respond: {e}")
+}
+
+/// Asks the camera portal for access. Blocks until the user answers the
+/// permission prompt, so it must not run on the main thread.
+fn request_portal_access(conn: &gio::DBusConnection) -> Result<(), String> {
+    // The Response signal is delivered to the context that is the thread
+    // default when subscribing, and nothing else iterates one on this
+    // thread.
+    let context = glib::MainContext::new();
+    context
+        .with_thread_default(|| wait_for_portal_access(conn, &context))
+        .map_err(|e| e.to_string())?
+}
+
+fn wait_for_portal_access(conn: &gio::DBusConnection, context: &glib::MainContext) -> Result<(), String> {
+    let sender = conn
+        .unique_name()
+        .map(|name| name.trim_start_matches(':').replace('.', "_"))
+        .unwrap_or_default();
+    let token = format!("barkeep{}", glib::random_int());
+
+    // Subscribed before the call so a fast response isn't missed.
+    let response: Rc<Cell<Option<u32>>> = Rc::default();
+    let subscription = {
+        let response = response.clone();
+        conn.signal_subscribe(
+            Some(PORTAL_NAME),
+            Some("org.freedesktop.portal.Request"),
+            Some("Response"),
+            Some(&format!("{PORTAL_PATH}/request/{sender}/{token}")),
+            None,
+            gio::DBusSignalFlags::NONE,
+            move |_, _, _, _, _, parameters| {
+                response.set(Some(parameters.child_value(0).get().unwrap_or(2)));
+            },
+        )
+    };
+    let options = glib::VariantDict::new(None);
+    options.insert("handle_token", &token);
+    let called = conn.call_sync(
+        Some(PORTAL_NAME),
+        PORTAL_PATH,
+        PORTAL_CAMERA,
+        "AccessCamera",
+        Some(&glib::Variant::tuple_from_iter([options.end()])),
+        None,
+        gio::DBusCallFlags::NONE,
+        -1,
+        gio::Cancellable::NONE,
+    );
+    while called.is_ok() && response.get().is_none() {
+        context.iteration(true);
+    }
+    conn.signal_unsubscribe(subscription);
+    called.map_err(portal_error)?;
+    match response.get() {
+        Some(0) => Ok(()),
+        _ => Err("Barkeep doesn't have permission to use the camera.".to_string()),
+    }
+}
+
+/// Opens a PipeWire connection limited to the cameras.
+fn open_portal_remote(conn: &gio::DBusConnection) -> Result<OwnedFd, String> {
+    let (reply, fds) = conn
+        .call_with_unix_fd_list_sync(
+            Some(PORTAL_NAME),
+            PORTAL_PATH,
+            PORTAL_CAMERA,
+            "OpenPipeWireRemote",
+            Some(&glib::Variant::tuple_from_iter([glib::VariantDict::new(None).end()])),
+            None,
+            gio::DBusCallFlags::NONE,
+            -1,
+            gio::UnixFDList::NONE,
+            gio::Cancellable::NONE,
+        )
+        .map_err(portal_error)?;
+    let fd = reply
+        .child_value(0)
+        .get::<glib::variant::Handle>()
+        .zip(fds)
+        .and_then(|(index, fds)| fds.get(index.0).ok())
+        .ok_or("The camera portal didn't return a connection.")?;
+    // SAFETY: UnixFDList::get returns a duplicate that the caller owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Candidate GStreamer camera source elements, in priority order. Must
@@ -181,13 +293,23 @@ fn spawn_orientation_tracker(videoflip: gst::Element, dialog_weak: glib::WeakRef
     });
 }
 
-/// Builds the full pipeline description for a given source element.
+/// The source stage for a camera outside a Flatpak.
 /// droidcamsrc needs its own branch: `mode=2` selects video-capture
 /// mode, and it needs explicit caps on its output or it fails to
 /// negotiate a format. NV21/640x480/30fps works for the FLX1S's back
 /// camera; a different device may need different values, and some
 /// gst-droid versions use different mode numbers for front vs back
 /// camera or video vs image capture.
+fn direct_source_stage(source: &str) -> String {
+    if source == "droidcamsrc" {
+        "droidcamsrc mode=2 ! video/x-raw,format=NV21,width=640,height=480,framerate=30/1"
+            .to_string()
+    } else {
+        source.to_string()
+    }
+}
+
+/// Builds the full pipeline description for a given source stage.
 ///
 /// videoflip is only on the preview leg, not the scan leg: the
 /// barcode decoder already tries all 4 rotations blind (see
@@ -195,20 +317,19 @@ fn spawn_orientation_tracker(videoflip: gst::Element, dialog_weak: glib::WeakRef
 /// spawn_orientation_tracker can look it up and update `method` live
 /// after the pipeline is playing; the value baked in via
 /// detect_preview_rotation() is only a starting point.
-fn build_pipeline_string(source: &str) -> String {
-    let source_stage = if source == "droidcamsrc" {
-        "droidcamsrc mode=2 ! video/x-raw,format=NV21,width=640,height=480,framerate=30/1"
-            .to_string()
-    } else {
-        source.to_string()
-    };
+///
+/// The leaky queues drop frames while the decoder is busy. Without them,
+/// slow decoding holds back the camera and the preview with it.
+fn build_pipeline_string(source_stage: &str) -> String {
     let rotation = detect_preview_rotation();
 
     format!(
         "{source_stage} ! videoconvert ! tee name=t \
-         t. ! queue ! videoflip name=rotate method={rotation} ! gtk4paintablesink name=preview_sink \
-         t. ! queue ! videoconvert ! video/x-raw,format=GRAY8 ! \
-         appsink name=scan_sink emit-signals=true max-buffers=1 drop=true"
+         t. ! queue leaky=downstream max-size-buffers=2 ! \
+         videoflip name=rotate method={rotation} ! gtk4paintablesink name=preview_sink \
+         t. ! queue leaky=downstream max-size-buffers=1 ! \
+         videoconvert ! video/x-raw,format=GRAY8 ! \
+         appsink name=scan_sink emit-signals=true max-buffers=1 drop=true sync=false"
     )
 }
 
@@ -218,14 +339,97 @@ enum PipelineOutcome {
     Error(String),
 }
 
+fn launch_pipeline(source_stage: &str) -> Result<gst::Pipeline, String> {
+    gst::parse::launch(&build_pipeline_string(source_stage))
+        .map_err(|e| format!("Couldn't build the camera pipeline: {e}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "Internal error: parsed pipeline wasn't a Pipeline".to_string())
+}
+
+fn start_direct_camera() -> Result<gst::Pipeline, String> {
+    let source = detect_camera_source().ok_or(
+        "No supported camera source found on this system (checked droidcamsrc, \
+         libcamerasrc, pipewiresrc, v4l2src -- none of those GStreamer plugins \
+         appear to be installed).",
+    )?;
+    let pipeline = launch_pipeline(&direct_source_stage(source))?;
+    // The call most likely to block for a while, depending on the source.
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|e| format!("Couldn't start the camera ({source}): {e}"))?;
+    Ok(pipeline)
+}
+
+fn start_portal_camera() -> Result<gst::Pipeline, String> {
+    let conn = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).map_err(portal_error)?;
+    request_portal_access(&conn)?;
+    // pipewiresrc duplicates the descriptor, so this copy can close once the
+    // pipeline is playing.
+    let fd = open_portal_remote(&conn)?;
+    // Formats in order of preference. A modest size keeps conversion cheap.
+    // Without a pixel aspect ratio, pipewiresrc can report a nonsense one
+    // that squashes the picture.
+    let pipeline = launch_pipeline(&format!(
+        "pipewiresrc fd={} always-copy=true ! capsfilter caps=\"\
+         video/x-raw,width=[320,1280],height=[240,1280],pixel-aspect-ratio=1/1;\
+         video/x-raw,pixel-aspect-ratio=1/1;\
+         video/x-raw\" ! videoconvert ! videoscale ! \
+         video/x-raw,width=640,pixel-aspect-ratio=1/1",
+        fd.as_raw_fd()
+    ))?;
+    // A camera that can't be opened is only reported once the pipeline tries
+    // to run, after set_state returns.
+    if pipeline.set_state(gst::State::Playing).is_ok()
+        && pipeline.state(gst::ClockTime::from_seconds(10)).0.is_ok()
+    {
+        return Ok(pipeline);
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    Err("The camera couldn't be started.".to_string())
+}
+
+/// Replaces the dialog's content with what went wrong and a way to scan
+/// from an image instead.
+fn show_scan_failure(dialog: &adw::Dialog, window: &glib::WeakRef<adw::ApplicationWindow>, message: &str) {
+    let image_button = gtk::Button::builder()
+        .label("Scan from Image")
+        .halign(gtk::Align::Center)
+        .css_classes(["pill", "suggested-action"])
+        .build();
+    {
+        let dialog = dialog.downgrade();
+        let window = window.clone();
+        image_button.connect_clicked(move |_| {
+            if let Some(dialog) = dialog.upgrade() {
+                dialog.close();
+            }
+            if let Some(window) = window.upgrade() {
+                let _ = WidgetExt::activate_action(&window, "win.scan-image", None);
+            }
+        });
+    }
+    let status = adw::StatusPage::builder()
+        .icon_name("camera-disabled-symbolic")
+        .title("Camera Not Available")
+        .description(glib::markup_escape_text(message))
+        .child(&image_button)
+        .build();
+
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&adw::WindowTitle::new("Scan Code", "")));
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&status));
+    dialog.set_child(Some(&toolbar));
+}
+
 /// Opens a modal scanning dialog with a live camera preview. Calls
 /// `on_detected(value, format)` the moment a barcode/QR is found in a
-/// frame, then closes itself. `on_error` is called instead if GStreamer
-/// can't be started at all (not installed, plugin missing, camera busy).
+/// frame, then closes itself. If the camera can't be used, the dialog
+/// says why and offers scanning from an image.
 pub fn open_scan_dialog(
     window: &adw::ApplicationWindow,
     on_detected: impl Fn(String, BarcodeType) + 'static,
-    on_error: impl Fn(String) + 'static,
 ) {
     let status_label = gtk::Label::new(Some("Starting camera\u{2026}"));
     status_label.add_css_class("dim-label");
@@ -269,60 +473,28 @@ pub fn open_scan_dialog(
                 return;
             }
 
-            let Some(source) = detect_camera_source() else {
-                *outcome.lock().unwrap() = Some(PipelineOutcome::Error(
-                    "No supported camera source found on this system (checked droidcamsrc, \
-                     libcamerasrc, pipewiresrc, v4l2src -- none of those GStreamer plugins \
-                     appear to be installed)."
-                        .to_string(),
-                ));
-                return;
+            let started = if in_flatpak() {
+                start_portal_camera()
+            } else {
+                start_direct_camera()
             };
-
-            let pipeline_str = build_pipeline_string(source);
-
-            let element = match gst::parse::launch(&pipeline_str) {
-                Ok(p) => p,
-                Err(e) => {
-                    *outcome.lock().unwrap() = Some(PipelineOutcome::Error(format!(
-                        "Couldn't build camera pipeline ({source}): {e}"
-                    )));
-                    return;
-                }
-            };
-            let pipeline = match element.downcast::<gst::Pipeline>() {
-                Ok(p) => p,
-                Err(_) => {
-                    *outcome.lock().unwrap() = Some(PipelineOutcome::Error(
-                        "Internal error: parsed pipeline wasn't a Pipeline".to_string(),
-                    ));
-                    return;
-                }
-            };
-
-            // The call most likely to block for a while, depending on
-            // the source. Fine to block this background thread.
-            if let Err(e) = pipeline.set_state(gst::State::Playing) {
-                *outcome.lock().unwrap() = Some(PipelineOutcome::Error(format!(
-                    "Couldn't start the camera ({source}): {e}"
-                )));
-                return;
-            }
-
-            *outcome.lock().unwrap() = Some(PipelineOutcome::Ready(pipeline));
+            *outcome.lock().unwrap() = Some(match started {
+                Ok(pipeline) => PipelineOutcome::Ready(pipeline),
+                Err(message) => PipelineOutcome::Error(message),
+            });
         });
     }
 
     // Polls every 50ms for the background thread's result.
     //
-    // on_detected/on_error are wrapped in Option since
-    // timeout_add_local requires a repeatable FnMut, but this closure
-    // only needs to use either once. Option::take() is a mutation
+    // on_detected is wrapped in Option since timeout_add_local requires a
+    // repeatable FnMut, but this closure only needs to use it once.
+    // Option::take() is a mutation
     // through &mut self, which FnMut permits, rather than a move out
     // of the environment.
     let dialog_weak = dialog.downgrade();
     let mut on_detected = Some(on_detected);
-    let mut on_error = Some(on_error);
+    let window_weak = window.downgrade();
     glib::source::timeout_add_local(std::time::Duration::from_millis(50), move || {
         let Some(found) = outcome.lock().unwrap().take() else {
             return glib::ControlFlow::Continue;
@@ -331,10 +503,7 @@ pub fn open_scan_dialog(
         match found {
             PipelineOutcome::Error(message) => {
                 if let Some(dialog) = dialog_weak.upgrade() {
-                    dialog.close();
-                }
-                if let Some(on_error) = on_error.take() {
-                    on_error(message);
+                    show_scan_failure(&dialog, &window_weak, &message);
                 }
             }
             PipelineOutcome::Ready(pipeline) => {
@@ -348,9 +517,8 @@ pub fn open_scan_dialog(
                     });
                     return glib::ControlFlow::Break;
                 };
-                if let (Some(on_detected), Some(on_error)) = (on_detected.take(), on_error.take())
-                {
-                    finish_scan_dialog(&dialog, pipeline, on_detected, on_error);
+                if let Some(on_detected) = on_detected.take() {
+                    finish_scan_dialog(&dialog, &window_weak, pipeline, on_detected);
                 }
             }
         }
@@ -365,15 +533,14 @@ pub fn open_scan_dialog(
 /// function doesn't call set_state itself).
 fn finish_scan_dialog(
     dialog: &adw::Dialog,
+    window: &glib::WeakRef<adw::ApplicationWindow>,
     pipeline: gst::Pipeline,
     on_detected: impl Fn(String, BarcodeType) + 'static,
-    on_error: impl Fn(String) + 'static,
 ) {
     let preview_sink_element = match pipeline.by_name("preview_sink") {
         Some(e) => e,
         None => {
-            on_error("Internal error: pipeline has no 'preview_sink' element".to_string());
-            dialog.close();
+            show_scan_failure(dialog, window, "Internal error: pipeline has no 'preview_sink' element");
             return;
         }
     };
@@ -438,14 +605,13 @@ fn finish_scan_dialog(
     {
         Some(a) => a,
         None => {
-            on_error("Internal error: pipeline has no 'scan_sink' AppSink".to_string());
-            dialog.close();
+            show_scan_failure(dialog, window, "Internal error: pipeline has no 'scan_sink' AppSink");
             return;
         }
     };
 
     // Thread-safe hand-off slot: written from the GStreamer streaming
-    // thread inside `new_sample`, read from the main thread's idle poll.
+    // thread inside `new_sample`, read from the main thread's poll.
     let result_slot: Arc<Mutex<Option<(String, BarcodeType)>>> = Arc::new(Mutex::new(None));
     let already_found = Arc::new(AtomicBool::new(false));
 
@@ -495,14 +661,17 @@ fn finish_scan_dialog(
     }
 
     // Main-thread poll: this closure is NOT required to be Send (it's
-    // `idle_add_local`, tied to the calling thread's MainContext, the
+    // `timeout_add_local`, tied to the calling thread's MainContext, the
     // GTK main thread here), so it's free to capture `on_detected` and
     // the dialog directly.
     {
         let result_slot = result_slot.clone();
         let dialog_weak = dialog.downgrade();
         let pipeline = pipeline.clone();
-        glib::source::idle_add_local(move || {
+        glib::source::timeout_add_local(std::time::Duration::from_millis(50), move || {
+            if dialog_weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
             let found = result_slot.lock().unwrap().take();
             match found {
                 Some((value, format)) => {

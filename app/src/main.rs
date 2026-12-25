@@ -6,6 +6,7 @@
 #![recursion_limit = "256"]
 
 mod camera;
+mod group_icons;
 mod window;
 
 use adw::prelude::*;
