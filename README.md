@@ -59,6 +59,10 @@ Cards are saved in `$XDG_DATA_HOME/barkeep/cards.json` and interface state in `$
 
 Bugs and ideas are welcome in the [issue tracker](https://dev.dunevent.net/aj/Barkeep/issues). If you would like to support the work, [donations](https://dunevent.net/donate) are appreciated.
 
+## AI Disclaimer
+
+This project has relied extensively on AI-assisted development, primarily Anthropic's Claude (various models), under human direction and manual testing.
+
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE). The interface and group icons come from GNOME's [Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit) (CC0), the set behind [Icon Library](https://gitlab.gnome.org/World/design/icon-library).
