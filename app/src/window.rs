@@ -185,11 +185,6 @@ fn build_header_menu_buttons() -> HeaderMenuButtons {
     let view_section = gio::Menu::new();
     view_section.append(Some("Hide Presently Invalid Cards"), Some("win.show-valid-only"));
     view_section.append(Some("Hide Archived Cards"), Some("win.show-archived"));
-    let group_tabs_menu = gio::Menu::new();
-    group_tabs_menu.append(Some("Names"), Some("win.group-tabs::names"));
-    group_tabs_menu.append(Some("Icons"), Some("win.group-tabs::icons"));
-    group_tabs_menu.append(Some("Both"), Some("win.group-tabs::both"));
-    view_section.append_submenu(Some("Group Tabs"), &group_tabs_menu);
     view_section.append(Some("Manage Groups"), Some("win.manage-groups"));
     menu_model.append_section(None, &view_section);
     // Own section, between Manage Groups and About, now that Import
@@ -1693,7 +1688,6 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
     window.add_action(&scan_image_action);
 
     let scan_camera_action = gio::SimpleAction::new("scan-camera", None);
-    scan_camera_action.set_enabled(camera::camera_available());
     {
         let store = store.clone();
         let refresh = refresh.clone();
@@ -1995,9 +1989,6 @@ fn build_group_label(name: &str, icon: Option<&str>, style: GroupTabStyle) -> gt
     content
 }
 
-/// Add/rename/remove/reorder groups, and choose their icons. Reorder is Up/Down buttons per
-/// row, not drag-and-drop; index-swap-and-rebuild is simpler and lower
-/// risk than wiring up GtkDragSource/GtkDropTarget correctly.
 /// Which bulk state a group is currently in, relative to the visible-
 /// selected cards open_change_groups_dialog was opened for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2302,6 +2293,8 @@ fn open_change_groups_dialog(
     dialog.present(Some(window));
 }
 
+/// Add/rename/remove/reorder groups, and choose their icons and what
+/// the group tabs show.
 fn open_manage_groups_dialog(
     window: &adw::ApplicationWindow,
     banner: &SharedBanner,
@@ -2497,6 +2490,30 @@ fn open_manage_groups_dialog(
     }
     (rebuild_rows.borrow())();
 
+    let tab_style_buttons = gtk::Box::builder()
+        .valign(gtk::Align::Center)
+        .css_classes(["linked"])
+        .build();
+    for (label, style) in [
+        ("Names", GroupTabStyle::Names),
+        ("Icons", GroupTabStyle::Icons),
+        ("Both", GroupTabStyle::Both),
+    ] {
+        let button = gtk::ToggleButton::builder()
+            .label(label)
+            .action_name("win.group-tabs")
+            .action_target(&group_tab_style_name(style).to_variant())
+            .build();
+        tab_style_buttons.append(&button);
+    }
+    let tabs_row = adw::ActionRow::builder().title("Group Tabs").build();
+    tabs_row.add_suffix(&tab_style_buttons);
+    let tabs_list_box = gtk::ListBox::builder()
+        .css_classes(["boxed-list"])
+        .selection_mode(gtk::SelectionMode::None)
+        .build();
+    tabs_list_box.append(&tabs_row);
+
     let add_row = adw::EntryRow::builder().title("New group name").build();
     let add_button = gtk::Button::from_icon_name("list-add-symbolic");
     add_button.add_css_class("flat");
@@ -2529,6 +2546,7 @@ fn open_manage_groups_dialog(
     content_box.set_margin_bottom(12);
     content_box.set_margin_start(12);
     content_box.set_margin_end(12);
+    content_box.append(&tabs_list_box);
     content_box.append(&add_list_box);
     content_box.append(&list_box);
 

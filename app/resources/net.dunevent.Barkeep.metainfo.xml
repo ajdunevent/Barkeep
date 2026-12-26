@@ -60,6 +60,16 @@
     <display_length compare="ge">360</display_length>
   </recommends>
   <releases>
+    <release version="0.2.1" date="2026-12-25">
+      <description>
+        <ul>
+          <li>The Group Tabs setting has moved from the main menu to Manage Groups</li>
+          <li>The camera preview is zoomed in, so codes can be held far enough away for the camera to focus</li>
+          <li>Scanning with the camera reads smaller, more distant, and blurrier codes, and no longer accepts a code it has only read once</li>
+          <li>The camera preview no longer starts out briefly rotated the wrong way</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-25">
       <description>
         <ul>

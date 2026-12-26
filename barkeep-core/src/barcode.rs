@@ -136,21 +136,170 @@ fn rotate_90_cw(data: &[u8], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
-/// Decodes a barcode/QR from a single raw grayscale frame, e.g. from a
-/// live camera feed. Tries the frame as-is, then rotated 90/180/270,
-/// since the camera sensor's mounting angle isn't known upstream.
-pub fn decode_luma(data: Vec<u8>, width: u32, height: u32) -> Option<(String, BarcodeType)> {
-    if let Some(found) = try_decode_luma(&data, width, height) {
-        return Some(found);
+/// Tries a frame as-is and turned a quarter. The readers handle upside-down
+/// codes themselves.
+fn decode_luma(data: &[u8], width: u32, height: u32) -> Option<(String, BarcodeType)> {
+    try_decode_luma(data, width, height)
+        .or_else(|| try_decode_luma(&rotate_90_cw(data, width, height), height, width))
+}
+
+/// Doubles a frame's width and height.
+fn enlarge(data: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut out = Vec::with_capacity(4 * w * h);
+    for y in 0..2 * h {
+        let row = &data[y / 2 * w..][..w];
+        let below = &data[y.div_ceil(2).min(h - 1) * w..][..w];
+        for x in 0..2 * w {
+            let next = x.div_ceil(2).min(w - 1);
+            let x = x / 2;
+            let sum = row[x] as u16 + row[next] as u16 + below[x] as u16 + below[next] as u16;
+            out.push((sum / 4) as u8);
+        }
     }
-    let r90 = rotate_90_cw(&data, width, height);
-    if let Some(found) = try_decode_luma(&r90, height, width) {
-        return Some(found);
+    out
+}
+
+/// Exaggerates each pixel's difference from its surroundings, which
+/// recovers bars and modules that an out-of-focus camera has smeared.
+fn sharpen(data: &[u8], width: u32, height: u32) -> Vec<u8> {
+    const RADIUS: usize = 5;
+    const STRENGTH: i32 = 3;
+    const AREA: i32 = ((2 * RADIUS + 1) * (2 * RADIUS + 1)) as i32;
+
+    let (w, h) = (width as usize, height as usize);
+    let mut out = data.to_vec();
+    if w <= 2 * RADIUS || h <= 2 * RADIUS {
+        return out;
     }
-    let r180 = rotate_90_cw(&r90, height, width);
-    if let Some(found) = try_decode_luma(&r180, width, height) {
-        return Some(found);
+    let mut columns = vec![0i32; w];
+    for row in data.chunks_exact(w).take(2 * RADIUS) {
+        for (column, &pixel) in columns.iter_mut().zip(row) {
+            *column += pixel as i32;
+        }
     }
-    let r270 = rotate_90_cw(&r180, width, height);
-    try_decode_luma(&r270, height, width)
+    for y in RADIUS..h - RADIUS {
+        let entering = &data[(y + RADIUS) * w..][..w];
+        for (column, &pixel) in columns.iter_mut().zip(entering) {
+            *column += pixel as i32;
+        }
+        let mut sum: i32 = columns[..2 * RADIUS].iter().sum();
+        for x in RADIUS..w - RADIUS {
+            sum += columns[x + RADIUS];
+            let pixel = data[y * w + x] as i32;
+            out[y * w + x] = (pixel + STRENGTH * (pixel - sum / AREA)).clamp(0, 255) as u8;
+            sum -= columns[x - RADIUS];
+        }
+        let leaving = &data[(y - RADIUS) * w..][..w];
+        for (column, &pixel) in columns.iter_mut().zip(leaving) {
+            *column -= pixel as i32;
+        }
+    }
+    out
+}
+
+/// Finds a barcode/QR in the grayscale frames of a live camera feed.
+/// Every other frame is enlarged and sharpened first, for codes too small
+/// or too blurred to read otherwise.
+#[derive(Default)]
+pub struct FrameScanner {
+    enlarge: bool,
+    unconfirmed: Option<(String, BarcodeType)>,
+}
+
+impl FrameScanner {
+    /// `data` must hold exactly `width` bytes per row.
+    pub fn scan(&mut self, data: &[u8], width: u32, height: u32) -> Option<(String, BarcodeType)> {
+        let found = if self.enlarge {
+            let (w, h) = (2 * width, 2 * height);
+            decode_luma(&sharpen(&enlarge(data, width, height), w, h), w, h)
+        } else {
+            decode_luma(data, width, height)
+        };
+        self.enlarge = !self.enlarge;
+        let found = found?;
+        // A blurred code can misread as a different, valid one.
+        if self.unconfirmed.as_ref() != Some(&found) {
+            self.unconfirmed = Some(found);
+            return None;
+        }
+        Some(found)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIDTH: u32 = 720;
+    const HEIGHT: u32 = 1280;
+
+    /// A white frame with the code in the middle, `scale` pixels per module.
+    fn frame(value: &str, barcode_type: BarcodeType, scale: u32) -> Vec<u8> {
+        let matrix = MultiFormatWriter::default()
+            .encode(value, &barcode_type.to_rxing().unwrap(), 1, 1)
+            .unwrap();
+        let rows = if barcode_type.is_linear() { 60 } else { matrix.height() };
+        let left = (WIDTH - matrix.width() * scale) / 2;
+        let top = (HEIGHT - rows * scale) / 2;
+        let mut data = vec![230u8; (WIDTH * HEIGHT) as usize];
+        for y in 0..rows * scale {
+            for x in 0..matrix.width() * scale {
+                if matrix.get(x / scale, (y / scale).min(matrix.height() - 1)) {
+                    data[((top + y) * WIDTH + left + x) as usize] = 25;
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn reads_every_format_at_every_angle() {
+        use BarcodeType::*;
+        for (barcode_type, value) in [
+            (QrCode, "COPPERKETTLE-4821"),
+            (Aztec, "COPPERKETTLE-4821"),
+            (DataMatrix, "COPPERKETTLE-4821"),
+            (Pdf417, "COPPERKETTLE-4821"),
+            (Code39, "KETTLE4821"),
+            (Code93, "KETTLE4821"),
+            (Code128, "KETTLE4821"),
+            (Codabar, "48217730"),
+            (Itf, "48217730"),
+            (Ean8, "96385074"),
+            (Ean13, "2004719362587"),
+        ] {
+            let (mut data, mut width, mut height) = (frame(value, barcode_type, 3), WIDTH, HEIGHT);
+            for angle in [0, 90, 180, 270] {
+                let found = decode_luma(&data, width, height);
+                assert!(
+                    found.as_ref().is_some_and(|(text, _)| text.contains(value)),
+                    "{barcode_type:?} at {angle}: {found:?}"
+                );
+                data = rotate_90_cw(&data, width, height);
+                std::mem::swap(&mut width, &mut height);
+            }
+        }
+    }
+
+    #[test]
+    fn codes_need_two_matching_reads() {
+        let first = frame("2004719362587", BarcodeType::Ean13, 3);
+        let second = frame("4006381333931", BarcodeType::Ean13, 3);
+        let mut scanner = FrameScanner::default();
+        assert_eq!(scanner.scan(&first, WIDTH, HEIGHT), None);
+        scanner.enlarge = false;
+        assert_eq!(scanner.scan(&second, WIDTH, HEIGHT), None);
+        scanner.enlarge = false;
+        assert_eq!(scanner.scan(&second, WIDTH, HEIGHT).unwrap().0, "4006381333931");
+    }
+
+    #[test]
+    fn enlarged_pass_reads_codes() {
+        let data = frame("COPPERKETTLE-4821", BarcodeType::QrCode, 3);
+        let mut scanner = FrameScanner { enlarge: true, ..Default::default() };
+        assert_eq!(scanner.scan(&data, WIDTH, HEIGHT), None);
+        scanner.enlarge = true;
+        assert_eq!(scanner.scan(&data, WIDTH, HEIGHT).unwrap().0, "COPPERKETTLE-4821");
+    }
 }

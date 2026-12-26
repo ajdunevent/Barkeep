@@ -12,65 +12,20 @@ use std::sync::{Arc, Mutex};
 use barkeep_core::barcode;
 use barkeep_core::card::BarcodeType;
 
-// Camera access on Linux phones is fragmented across hardware/OS
-// combinations, no one GStreamer source works everywhere:
-//   - Halium/UBports-lineage devices, including the FLX1/FLX1S (per
-//     FuriLabs' own camera app source, which depends on
-//     `qt5-cameraplugin-aal` and `gstreamer1.0-droid`), bridge the
-//     Android camera HAL via libhybris; the matching element is
-//     `droidcamsrc`. It's picky about caps, failing to negotiate
-//     ("failed to negotiate vidsrc") without them given explicitly.
-//   - postmarketOS/Mobian-style devices (PinePhone, Librem5) generally
-//     go through libcamera (`libcamerasrc`) or PipeWire's camera
-//     portal (`pipewiresrc`) instead.
-//   - A plain UVC-ish v4l2 device (`v4l2src`) is the fallback.
-// detect_camera_source() picks whichever element is actually
-// registered on the system, in this priority order.
-//
-// In a Flatpak none of that applies: the runtime has neither
-// `droidcamsrc` nor `libcamerasrc`, and the camera is only reachable
-// through the camera portal, which hands over a PipeWire connection for
-// `pipewiresrc`.
-//
-// The gtk4paintablesink element requires the `gstreamer1.0-gtk4`
-// plugin package installed system-wide; Cargo can't pull it in.
+// The camera is only reached through the camera portal, which hands over a
+// PipeWire connection for `pipewiresrc`.
 //
 // THREADING NOTE: pipeline construction and set_state(Playing) both
-// run on a background thread, not the GTK main thread, since some
-// source elements block synchronously for a while during startup
-// (binder/HAL round-trips for droidcamsrc, PipeWire registry
-// negotiation for pipewiresrc) and doing that on the main thread would
-// freeze the whole app's UI. AppSink::new_sample runs on GStreamer's
-// own streaming thread once playing, and gstreamer-app requires that
-// callback to be `Send`; GTK/libadwaita objects aren't thread-safe, so
-// neither background context can touch them. Background work only
-// writes into a plain `Arc<Mutex<...>>`, and a `glib` timeout source
-// on the main thread polls that slot and is the only place that
-// touches GTK or calls `on_detected`.
-
-/// Cheap heuristic for whether to grey out the "Scan with Camera" menu
-/// item. Doesn't guarantee GStreamer can actually open the device,
-/// just that something camera-shaped exists.
-///
-/// Always true in a Flatpak, which can't see /dev/video*. The portal's
-/// IsCameraPresent is no substitute: it reads false on FuriOS although
-/// the camera works.
-pub fn camera_available() -> bool {
-    if in_flatpak() {
-        return true;
-    }
-    std::fs::read_dir("/dev")
-        .map(|entries| {
-            entries
-                .filter_map(|e| e.ok())
-                .any(|e| e.file_name().to_string_lossy().starts_with("video"))
-        })
-        .unwrap_or(false)
-}
-
-fn in_flatpak() -> bool {
-    std::path::Path::new("/.flatpak-info").exists()
-}
+// run on a background thread, not the GTK main thread, since the
+// permission prompt and PipeWire negotiation both block, and doing that
+// on the main thread would freeze the whole app's UI.
+// AppSink::new_sample runs on GStreamer's own streaming thread once
+// playing, and gstreamer-app requires that callback to be `Send`;
+// GTK/libadwaita objects aren't thread-safe, so neither background
+// context can touch them. Background work only writes into a plain
+// `Arc<Mutex<...>>`, and a `glib` timeout source on the main thread
+// polls that slot and is the only place that touches GTK or calls
+// `on_detected`.
 
 const PORTAL_NAME: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -165,29 +120,15 @@ fn open_portal_remote(conn: &gio::DBusConnection) -> Result<OwnedFd, String> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Candidate GStreamer camera source elements, in priority order. Must
-/// call gst::init() before this is checked (ElementFactory::find() looks
-/// up the plugin registry, which init() populates).
-const CAMERA_SOURCE_CANDIDATES: &[&str] =
-    &["droidcamsrc", "libcamerasrc", "pipewiresrc", "v4l2src"];
-
-/// Picks the first candidate source whose GStreamer plugin is actually
-/// registered on this system, rather than assuming any one of them.
-/// `None` if none of them are available at all.
-fn detect_camera_source() -> Option<&'static str> {
-    CAMERA_SOURCE_CANDIDATES
-        .iter()
-        .find(|name| gst::ElementFactory::find(name).is_some())
-        .copied()
-}
-
-fn orientation_to_videoflip_method(orientation: &str) -> &'static str {
+/// None for "undefined", which iio-sensor-proxy reports until the first
+/// measurement after a claim.
+fn orientation_to_videoflip_method(orientation: &str) -> Option<&'static str> {
     match orientation {
-        "normal" => "none",
-        "left-up" => "clockwise",
-        "right-up" => "counterclockwise",
-        "bottom-up" => "rotate-180",
-        _ => "none",
+        "normal" => Some("none"),
+        "left-up" => Some("clockwise"),
+        "right-up" => Some("counterclockwise"),
+        "bottom-up" => Some("rotate-180"),
+        _ => None,
     }
 }
 
@@ -217,18 +158,22 @@ fn sensor_proxy_call(
 /// Reads the property directly each time. gio::DBusProxy only caches
 /// properties and refreshes them from the main loop, which the polling
 /// thread in spawn_orientation_tracker doesn't have.
-fn read_accelerometer_orientation(conn: &gio::DBusConnection) -> Option<String> {
+fn read_sensor_property(conn: &gio::DBusConnection, property: &str) -> Option<glib::Variant> {
     let reply = sensor_proxy_call(
         conn,
         "org.freedesktop.DBus.Properties",
         "Get",
-        Some(&(SENSOR_PROXY_NAME, "AccelerometerOrientation").to_variant()),
+        Some(&(SENSOR_PROXY_NAME, property).to_variant()),
     )?;
     let (value,) = reply.get::<(glib::Variant,)>()?;
-    value.str().map(str::to_owned)
+    Some(value)
 }
 
-/// One-shot AccelerometerOrientation read over iio-sensor-proxy, used
+fn read_rotation(conn: &gio::DBusConnection) -> Option<&'static str> {
+    orientation_to_videoflip_method(read_sensor_property(conn, "AccelerometerOrientation")?.str()?)
+}
+
+/// Waits up to a second for iio-sensor-proxy's first measurement, used
 /// only to pick a starting videoflip method before the pipeline
 /// starts. Live tracking (spawn_orientation_tracker) is what keeps the
 /// preview correct as the phone rotates: an earlier version only
@@ -237,10 +182,18 @@ fn read_accelerometer_orientation(conn: &gio::DBusConnection) -> Option<String> 
 fn detect_preview_rotation() -> &'static str {
     (|| -> Option<&'static str> {
         let conn = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE).ok()?;
+        if !read_sensor_property(&conn, "HasAccelerometer")?.get::<bool>()? {
+            return None;
+        }
         sensor_proxy_call(&conn, SENSOR_PROXY_NAME, "ClaimAccelerometer", None)?;
-        let orientation = read_accelerometer_orientation(&conn);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        let mut rotation = read_rotation(&conn);
+        while rotation.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            rotation = read_rotation(&conn);
+        }
         sensor_proxy_call(&conn, SENSOR_PROXY_NAME, "ReleaseAccelerometer", None);
-        Some(orientation_to_videoflip_method(&orientation?))
+        rotation
     })()
     .unwrap_or("none")
 }
@@ -251,7 +204,7 @@ fn detect_preview_rotation() -> &'static str {
 /// `should_stop` lets the background thread notice the dialog closed
 /// and release the accelerometer.
 fn spawn_orientation_tracker(videoflip: gst::Element, dialog_weak: glib::WeakRef<adw::Dialog>) {
-    let latest: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("none"));
+    let latest: Arc<Mutex<Option<&'static str>>> = Arc::default();
     let should_stop = Arc::new(AtomicBool::new(false));
 
     {
@@ -266,8 +219,8 @@ fn spawn_orientation_tracker(videoflip: gst::Element, dialog_weak: glib::WeakRef
             }
 
             while !should_stop.load(Ordering::SeqCst) {
-                if let Some(orientation) = read_accelerometer_orientation(&conn) {
-                    *latest.lock().unwrap() = orientation_to_videoflip_method(&orientation);
+                if let Some(rotation) = read_rotation(&conn) {
+                    *latest.lock().unwrap() = Some(rotation);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(400));
             }
@@ -276,15 +229,15 @@ fn spawn_orientation_tracker(videoflip: gst::Element, dialog_weak: glib::WeakRef
         });
     }
 
-    let applied: std::cell::Cell<&'static str> = std::cell::Cell::new("none");
+    let applied: Cell<Option<&'static str>> = Cell::default();
     glib::source::timeout_add_local(std::time::Duration::from_millis(150), move || {
         if dialog_weak.upgrade().is_none() {
             should_stop.store(true, Ordering::SeqCst);
             return glib::ControlFlow::Break;
         }
-        let current = *latest.lock().unwrap();
-        if current != applied.get() {
-            applied.set(current);
+        let latest = *latest.lock().unwrap();
+        if let Some(current) = latest.filter(|_| latest != applied.get()) {
+            applied.set(latest);
             // Sets videoflip's "method" from its string nick, matching
             // how build_pipeline_string sets it initially.
             videoflip.set_property_from_str("method", current);
@@ -293,30 +246,16 @@ fn spawn_orientation_tracker(videoflip: gst::Element, dialog_weak: glib::WeakRef
     });
 }
 
-/// The source stage for a camera outside a Flatpak.
-/// droidcamsrc needs its own branch: `mode=2` selects video-capture
-/// mode, and it needs explicit caps on its output or it fails to
-/// negotiate a format. NV21/640x480/30fps works for the FLX1S's back
-/// camera; a different device may need different values, and some
-/// gst-droid versions use different mode numbers for front vs back
-/// camera or video vs image capture.
-fn direct_source_stage(source: &str) -> String {
-    if source == "droidcamsrc" {
-        "droidcamsrc mode=2 ! video/x-raw,format=NV21,width=640,height=480,framerate=30/1"
-            .to_string()
-    } else {
-        source.to_string()
-    }
-}
-
 /// Builds the full pipeline description for a given source stage.
 ///
 /// videoflip is only on the preview leg, not the scan leg: the
-/// barcode decoder already tries all 4 rotations blind (see
-/// barcode::decode_luma). Named (`name=rotate`) so
+/// barcode decoder already handles every rotation (see
+/// barcode::FrameScanner). Named (`name=rotate`) so
 /// spawn_orientation_tracker can look it up and update `method` live
 /// after the pipeline is playing; the value baked in via
 /// detect_preview_rotation() is only a starting point.
+///
+/// `zoom` is set up by zoom_to_centre().
 ///
 /// The leaky queues drop frames while the decoder is busy. Without them,
 /// slow decoding holds back the camera and the preview with it.
@@ -324,11 +263,13 @@ fn build_pipeline_string(source_stage: &str) -> String {
     let rotation = detect_preview_rotation();
 
     format!(
-        "{source_stage} ! videoconvert ! tee name=t \
+        "{source_stage} ! videoconvert ! videocrop name=zoom ! tee name=t \
          t. ! queue leaky=downstream max-size-buffers=2 ! \
+         videoscale ! video/x-raw,width=[1,640],pixel-aspect-ratio=1/1 ! \
          videoflip name=rotate method={rotation} ! gtk4paintablesink name=preview_sink \
          t. ! queue leaky=downstream max-size-buffers=1 ! \
-         videoconvert ! video/x-raw,format=GRAY8 ! \
+         videoconvert ! videoscale ! \
+         video/x-raw,format=GRAY8,width=[1,640],height=[1,640],pixel-aspect-ratio=1/1 ! \
          appsink name=scan_sink emit-signals=true max-buffers=1 drop=true sync=false"
     )
 }
@@ -339,28 +280,41 @@ enum PipelineOutcome {
     Error(String),
 }
 
-fn launch_pipeline(source_stage: &str) -> Result<gst::Pipeline, String> {
-    gst::parse::launch(&build_pipeline_string(source_stage))
-        .map_err(|e| format!("Couldn't build the camera pipeline: {e}"))?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| "Internal error: parsed pipeline wasn't a Pipeline".to_string())
+/// Crops to the middle half of the picture, which the preview then shows
+/// at twice the size. Phone cameras can't focus up close, and the zoom
+/// makes a code fill the preview from a distance where they can.
+fn zoom_to_centre(crop: &gst::Element) {
+    let Some(pad) = crop.static_pad("sink") else {
+        return;
+    };
+    let crop = crop.downgrade();
+    // The size is only known once the camera's format arrives.
+    pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+        if let (Some(crop), Some(gst::EventView::Caps(caps))) =
+            (crop.upgrade(), info.event().map(|event| event.view()))
+        {
+            if let Ok(video) = gstreamer_video::VideoInfo::from_caps(caps.caps()) {
+                // Odd offsets would misalign the color planes.
+                let (x, y) = ((video.width() / 4) as i32 & !1, (video.height() / 4) as i32 & !1);
+                crop.set_properties(&[("left", &x), ("right", &x), ("top", &y), ("bottom", &y)]);
+            }
+        }
+        gst::PadProbeReturn::Ok
+    });
 }
 
-fn start_direct_camera() -> Result<gst::Pipeline, String> {
-    let source = detect_camera_source().ok_or(
-        "No supported camera source found on this system (checked droidcamsrc, \
-         libcamerasrc, pipewiresrc, v4l2src -- none of those GStreamer plugins \
-         appear to be installed).",
-    )?;
-    let pipeline = launch_pipeline(&direct_source_stage(source))?;
-    // The call most likely to block for a while, depending on the source.
-    pipeline
-        .set_state(gst::State::Playing)
-        .map_err(|e| format!("Couldn't start the camera ({source}): {e}"))?;
+fn launch_pipeline(source_stage: &str) -> Result<gst::Pipeline, String> {
+    let pipeline = gst::parse::launch(&build_pipeline_string(source_stage))
+        .map_err(|e| format!("Couldn't build the camera pipeline: {e}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "Internal error: parsed pipeline wasn't a Pipeline".to_string())?;
+    if let Some(crop) = pipeline.by_name("zoom") {
+        zoom_to_centre(&crop);
+    }
     Ok(pipeline)
 }
 
-fn start_portal_camera() -> Result<gst::Pipeline, String> {
+fn start_camera() -> Result<gst::Pipeline, String> {
     let conn = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).map_err(portal_error)?;
     request_portal_access(&conn)?;
     // pipewiresrc duplicates the descriptor, so this copy can close once the
@@ -373,8 +327,7 @@ fn start_portal_camera() -> Result<gst::Pipeline, String> {
         "pipewiresrc fd={} always-copy=true ! capsfilter caps=\"\
          video/x-raw,width=[320,1280],height=[240,1280],pixel-aspect-ratio=1/1;\
          video/x-raw,pixel-aspect-ratio=1/1;\
-         video/x-raw\" ! videoconvert ! videoscale ! \
-         video/x-raw,width=640,pixel-aspect-ratio=1/1",
+         video/x-raw\"",
         fd.as_raw_fd()
     ))?;
     // A camera that can't be opened is only reported once the pipeline tries
@@ -473,12 +426,7 @@ pub fn open_scan_dialog(
                 return;
             }
 
-            let started = if in_flatpak() {
-                start_portal_camera()
-            } else {
-                start_direct_camera()
-            };
-            *outcome.lock().unwrap() = Some(match started {
+            *outcome.lock().unwrap() = Some(match start_camera() {
                 Ok(pipeline) => PipelineOutcome::Ready(pipeline),
                 Err(message) => PipelineOutcome::Error(message),
             });
@@ -582,8 +530,7 @@ fn finish_scan_dialog(
     // thread-safe to hold/clone across threads (unlike GTK objects),
     // but a synchronous set_state(Null) here, on the main thread,
     // would block the whole app if it races the background-thread
-    // set_state(Playing) from open_scan_dialog (droidcamsrc in
-    // particular can take a long time to start): GStreamer's
+    // set_state(Playing) from open_scan_dialog: GStreamer's
     // state-change machinery has to serialize the two, and the main
     // thread can't return to let the process exit while blocked. This
     // fixes a real symptom: the app freezing and outliving the window
@@ -618,6 +565,7 @@ fn finish_scan_dialog(
     {
         let result_slot = result_slot.clone();
         let already_found = already_found.clone();
+        let scanner = Mutex::new(barcode::FrameScanner::default());
         appsink.set_callbacks(
             gst_app::AppSinkCallbacks::builder()
                 .new_sample(move |appsink| {
@@ -633,9 +581,17 @@ fn finish_scan_dialog(
                     let info = gstreamer_video::VideoInfo::from_caps(caps)
                         .map_err(|_| gst::FlowError::Error)?;
                     let map = buffer.map_readable().map_err(|_| gst::FlowError::Error)?;
+                    // Rows are padded when the width isn't a multiple of four.
+                    let width = info.width() as usize;
+                    let pixels: Vec<u8> = map
+                        .chunks(info.stride()[0] as usize)
+                        .take(info.height() as usize)
+                        .flat_map(|row| &row[..width.min(row.len())])
+                        .copied()
+                        .collect();
 
                     if let Some((value, format)) =
-                        barcode::decode_luma(map.as_slice().to_vec(), info.width(), info.height())
+                        scanner.lock().unwrap().scan(&pixels, info.width(), info.height())
                     {
                         already_found.store(true, Ordering::SeqCst);
                         // Deliberately NOT calling pipeline.set_state()
