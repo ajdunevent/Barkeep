@@ -60,6 +60,11 @@
     <display_length compare="ge">360</display_length>
   </recommends>
   <releases>
+    <release version="0.2.2" date="2026-12-27">
+      <description>
+        <p>The wrench group icon is no longer always black</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-25">
       <description>
         <ul>

@@ -3,3 +3,4 @@
 /.flatpak-builder
 /dist
 /.archived
+.no-sync
